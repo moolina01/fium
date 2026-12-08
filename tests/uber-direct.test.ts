@@ -4,7 +4,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(() => ({ uberToken: { findUnique: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn() } }));
 vi.mock("../app/db.server", () => ({ default: db }));
 
-import { createDelivery, describeUberError, UberApiError, type CreateDeliveryRequest } from "../app/services/uber-direct.server";
+import {
+  createDelivery,
+  describeUberError,
+  getDeliveryQuote,
+  isUncertainDeliveryCreation,
+  UberApiError,
+  UberNoResponseError,
+  type CreateDeliveryRequest,
+} from "../app/services/uber-direct.server";
 
 const creds = { clientId: "client-1", clientSecret: "secret", customerId: "cust-1" };
 const req: CreateDeliveryRequest = {
@@ -74,5 +82,55 @@ describe("createDelivery", () => {
     const err = await createDelivery(creds, req).catch((e) => e);
     expect(err).toBeInstanceOf(UberApiError);
     expect(describeUberError(err)).toBe("Uber Direct no pudo ubicar o entregar en esa dirección.");
+  });
+});
+
+describe("llamadas a Uber: tiempo máximo, token vencido y errores ambiguos", () => {
+  it("token rechazado (401) → pide uno nuevo y reintenta UNA vez", async () => {
+    let calls = 0;
+    fetchMock.mockImplementation(async () =>
+      ++calls === 1 ? new Response("unauthorized", { status: 401 }) : new Response(JSON.stringify(uberResponse), { status: 200 })
+    );
+    const result = await createDelivery(creds, req);
+    expect(result.id).toBe("del_1");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(db.uberToken.deleteMany).toHaveBeenCalledWith({ where: { clientId: "client-1" } });
+  });
+
+  it("401 dos veces → falla, sin reintentos infinitos", async () => {
+    fetchMock.mockImplementation(async () => new Response("unauthorized", { status: 401 }));
+    const err = await createDelivery(creds, req).catch((e) => e);
+    expect(err).toBeInstanceOf(UberApiError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("toda llamada lleva tiempo máximo", async () => {
+    await createDelivery(creds, req);
+    expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("Uber no responde al CREAR → ambiguo (pudo crearse)", async () => {
+    fetchMock.mockRejectedValue(Object.assign(new Error("aborted"), { name: "TimeoutError" }));
+    const err = await createDelivery(creds, req).catch((e) => e);
+    expect(err).toBeInstanceOf(UberNoResponseError);
+    expect(isUncertainDeliveryCreation(err)).toBe(true);
+    expect(describeUberError(err)).toBe("Uber Direct no respondió a tiempo.");
+  });
+
+  it("Uber responde 5xx al CREAR → ambiguo", async () => {
+    fetchMock.mockImplementation(async () => new Response("upstream error", { status: 503 }));
+    expect(isUncertainDeliveryCreation(await createDelivery(creds, req).catch((e) => e))).toBe(true);
+  });
+
+  it("Uber rechaza con 4xx → NO es ambiguo (seguro que no se creó)", async () => {
+    fetchMock.mockImplementation(async () => new Response('{"code":"address_undeliverable"}', { status: 400 }));
+    expect(isUncertainDeliveryCreation(await createDelivery(creds, req).catch((e) => e))).toBe(false);
+  });
+
+  it("si lo que no responde es la COTIZACIÓN → NO es ambiguo (no crea envíos)", async () => {
+    fetchMock.mockRejectedValue(new Error("network down"));
+    const err = await getDeliveryQuote(creds, { pickupAddress: req.pickupAddress, dropoffAddress: req.dropoffAddress }).catch((e) => e);
+    expect(err).toBeInstanceOf(UberNoResponseError);
+    expect(isUncertainDeliveryCreation(err)).toBe(false);
   });
 });

@@ -31,6 +31,9 @@ import { roboCourierSpec, type TestScenario, type UndeliverableAction } from "..
 
 const UBER_AUTH_URL = "https://auth.uber.com/oauth/v2/token";
 const UBER_API_BASE = "https://api.uber.com/v1";
+const DELIVERIES_PATH = "/deliveries";
+// Máximo que se espera a Uber por petición.
+const UBER_TIMEOUT_MS = 10_000;
 
 // ─── Credenciales por tienda ──────────────────────────────────────────────────
 // Cada tienda conecta su propia cuenta de Uber Direct (con su tarjeta), así que
@@ -115,6 +118,7 @@ async function getAccessToken(creds: UberCreds): Promise<string> {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: params,
+    signal: AbortSignal.timeout(UBER_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -181,6 +185,29 @@ export class UberApiError extends Error {
   }
 }
 
+/**
+ * Uber no respondió (timeout o error de red). Si era la creación de un envío,
+ * NO sabemos si Uber alcanzó a crearlo: ver isUncertainDeliveryCreation.
+ */
+export class UberNoResponseError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause });
+    this.name = "UberNoResponseError";
+  }
+}
+
+/**
+ * true si falló la creación de un envío de forma AMBIGUA: Uber no respondió o
+ * respondió 5xx, así que el envío pudo haberse creado igual. En ese caso no hay
+ * que reintentar a ciegas (se arriesga un segundo courier): la tienda debe
+ * revisar su panel de Uber primero.
+ */
+export function isUncertainDeliveryCreation(err: unknown): boolean {
+  const ambiguous =
+    err instanceof UberNoResponseError || (err instanceof UberApiError && err.status >= 500);
+  return ambiguous && (err as Error).message.includes(`POST ${DELIVERIES_PATH}:`);
+}
+
 // ─── Mensajes de error legibles ─────────────────────────────────────────────
 // Códigos documentados por Uber Direct para deliveries/quotes rechazados.
 // Se usan para mostrarle al merchant POR QUÉ falló un auto-despacho, en vez de
@@ -203,6 +230,7 @@ export function describeUberError(err: unknown): string {
     return `Uber Direct devolvió un error (código ${err.status}).`;
   }
   if (err instanceof UberNotConfiguredError) return err.message;
+  if (err instanceof UberNoResponseError) return "Uber Direct no respondió a tiempo.";
   return err instanceof Error ? err.message : "Error desconocido al contactar Uber Direct.";
 }
 
@@ -211,26 +239,44 @@ export function describeUberError(err: unknown): string {
 async function uberFetch<T>(
   creds: UberCreds,
   path: string,
-  options: { method?: string; body?: unknown } = {}
+  options: { method?: string; body?: unknown } = {},
+  retriedAuth = false
 ): Promise<T> {
   const token = await getAccessToken(creds);
   const url = `${UBER_API_BASE}/customers/${creds.customerId}${path}`;
+  const label = `Uber API ${options.method ?? "GET"} ${path}`;
 
-  const res = await fetch(url, {
-    method: options.method ?? "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new UberApiError(`Uber API ${options.method ?? "GET"} ${path}`, res.status, text);
+  let res: Response;
+  let text: string;
+  try {
+    // Tiempo máximo: sin esto, si Uber se cuelga la petición queda colgada para siempre.
+    res = await fetch(url, {
+      method: options.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+      signal: AbortSignal.timeout(UBER_TIMEOUT_MS),
+    });
+    text = await res.text();
+  } catch (e) {
+    throw new UberNoResponseError(`${label}: sin respuesta de Uber (${e instanceof Error ? e.message : String(e)})`, e);
   }
 
-  return res.json() as Promise<T>;
+  // Token rechazado (vencido antes de tiempo o credenciales rotadas): se pide uno
+  // nuevo y se reintenta UNA vez. Un 401 significa que Uber no procesó la petición,
+  // así que reintentar no puede duplicar un envío.
+  if (res.status === 401 && !retriedAuth) {
+    await invalidateToken(creds);
+    return uberFetch<T>(creds, path, options, true);
+  }
+
+  if (!res.ok) {
+    throw new UberApiError(label, res.status, text);
+  }
+
+  return JSON.parse(text) as T;
 }
 
 // ─── Tipos: Dirección ───────────────────────────────────────────────────────
@@ -448,7 +494,7 @@ export async function createDelivery(
   // configuración por defecto de Uber, que puede cambiar.
   body.undeliverable_action = req.undeliverableAction ?? "leave_at_door";
 
-  const data = await uberFetch<Record<string, unknown>>(creds, "/deliveries", {
+  const data = await uberFetch<Record<string, unknown>>(creds, DELIVERIES_PATH, {
     method: "POST",
     body,
   });

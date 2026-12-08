@@ -4,9 +4,9 @@ import { Link, useActionData, useFetcher, useLoaderData, useRevalidator } from "
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
-import { getDelivery, cancelDelivery, getStoreUberCreds } from "../services/uber-direct.server";
+import { getDelivery, getStoreUberCreds } from "../services/uber-direct.server";
 import { logError } from "../lib/logger.server";
-import { applyUberStatus, describeVehicle, reopenReturnedDelivery } from "../lib/delivery-status.server";
+import { applyUberStatus, cancelDeliveryByStore, describeVehicle, reopenReturnedDelivery } from "../lib/delivery-status.server";
 import { colors as F, FONT, DISPLAY_FONT } from "../lib/theme";
 import { formatTimeCL } from "../lib/dispatch-hours";
 
@@ -99,26 +99,11 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
   }
 
   if (intent === "cancel_delivery") {
-    const delivery = await db.delivery.findFirst({ where: { id: deliveryId, shop: session.shop } });
-    if (!delivery?.uberDeliveryId) return { error: "Envío no encontrado." };
-    try {
-      // Se marca "canceled" ANTES de llamar a Uber: así el webhook de cancelación
-      // que manda Uber no se confunde con una cancelación de Uber (sin courier).
-      await db.delivery.update({ where: { id: deliveryId }, data: { status: "canceled" } });
-      try {
-        const creds = await getStoreUberCreds(session.shop);
-        await cancelDelivery(creds, delivery.uberDeliveryId);
-      } catch (e) {
-        await db.delivery.update({ where: { id: deliveryId }, data: { status: delivery.status } });
-        throw e;
-      }
-      throw redirect("/app");
-    } catch (e) {
-      if (e instanceof Response) throw e;
-      logError("deliveries/detail/cancel", e, { deliveryId, shop: session.shop });
-      const msg = e instanceof Error ? e.message : "No se pudo cancelar.";
-      return { error: msg };
-    }
+    const result = await cancelDeliveryByStore(admin, session.shop, deliveryId, "deliveries/detail/cancel");
+    if ("error" in result) return { error: result.error };
+    // Si Shopify no dejó reabrir el pedido, el aviso se muestra aquí mismo.
+    if (result.warning) return { error: result.warning };
+    throw redirect("/app");
   }
 
   return { error: "Acción desconocida." };
@@ -160,11 +145,13 @@ function SummaryStat({ label, value, hint }: { label: string; value: string; hin
 }
 
 const STATUS_MAP: Record<string, { label: string; color: string; description: string }> = {
+  creating: { label: "Creando envío", color: F.warning, description: "Fium está creando el envío en Uber Direct. Recarga en unos segundos." },
   pending: { label: "Buscando conductor", color: F.warning, description: "Uber Direct recibió el envío y está asignando un conductor." },
   pickup: { label: "Va a tu tienda", color: "#3B82F6", description: "El conductor va en camino a retirar el pedido. Ten el paquete listo." },
   pickup_complete: { label: "Retirado", color: "#3B82F6", description: "El conductor ya retiró el paquete y va camino al cliente." },
   dropoff: { label: "Camino al cliente", color: F.brand, description: "El conductor está llegando donde el cliente." },
   delivered: { label: "Entregado", color: F.success, description: "El pedido fue entregado." },
+  canceling: { label: "Cancelando…", color: F.warning, description: "Fium está cancelando el envío en Uber Direct." },
   canceled: { label: "Cancelado", color: F.danger, description: "Este envío fue cancelado." },
   returned: { label: "Vuelve a la tienda", color: F.danger, description: "El conductor no pudo entregar y trae el pedido de vuelta a tu tienda." },
   failed: { label: "Falló el despacho", color: F.danger, description: "No se pudo crear el envío en Uber Direct." },
@@ -199,7 +186,7 @@ export default function DeliveryDetail() {
   const busy = fetcher.state !== "idle";
   const font = { fontFamily: FONT };
   const statusInfo = STATUS_MAP[delivery.status] ?? { label: delivery.status, color: F.muted, description: "" };
-  const canCancel = !["delivered", "canceled", "returned", "failed"].includes(delivery.status);
+  const canCancel = !["creating", "canceling", "delivered", "canceled", "returned", "failed"].includes(delivery.status);
 
   return (
     <s-page heading={delivery.orderNumber}>

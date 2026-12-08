@@ -3,6 +3,63 @@ import { unauthenticated } from "../shopify.server";
 import { addFulfillmentEvent, cancelOrderFulfillments, type FulfillmentEventStatus } from "./fulfillment.server";
 import { logError, logInfo } from "./logger.server";
 import { notifyDeliveryProblem } from "./notifications.server";
+import { cancelDelivery, getStoreUberCreds } from "../services/uber-direct.server";
+import { CREATING } from "./dispatch-claim.server";
+
+// Estado transitorio mientras la tienda cancela un envío (entre "en curso" y "canceled").
+export const CANCELING = "canceling";
+
+export const STORE_CANCELED_NOTE = "Cancelaste el envío anterior. Puedes despacharlo de nuevo.";
+
+/**
+ * La tienda cancela un envío desde Fium (dashboard o detalle del envío):
+ *  1. Lo bloquea como "canceling" (atómico: dos clics no cancelan dos veces, y
+ *     nadie puede re-despachar el pedido mientras tanto).
+ *  2. Lo cancela en Uber. Si Uber se niega, vuelve a su estado anterior.
+ *  3. Queda "canceled" y se reabre el pedido en Shopify (sin "enviado" ni el link
+ *     de un envío muerto), así vuelve a "Por despachar" para despacharlo de nuevo.
+ */
+export async function cancelDeliveryByStore(
+  admin: Parameters<typeof cancelOrderFulfillments>[0],
+  shop: string,
+  deliveryId: string,
+  context: string
+): Promise<{ ok: true; warning?: string } | { error: string }> {
+  const delivery = await db.delivery.findFirst({ where: { id: deliveryId, shop } });
+  if (!delivery?.uberDeliveryId) return { error: "Envío no encontrado." };
+
+  const locked = await db.delivery.updateMany({
+    where: { id: delivery.id, status: { notIn: ["creating", CANCELING, "canceled", "delivered", "returned", "failed"] } },
+    data: { status: CANCELING },
+  });
+  if (locked.count === 0) {
+    return { error: "Este envío ya no se puede cancelar (ya terminó o se está cancelando). Recarga la página." };
+  }
+
+  try {
+    const creds = await getStoreUberCreds(shop);
+    await cancelDelivery(creds, delivery.uberDeliveryId);
+  } catch (e) {
+    await db.delivery.updateMany({ where: { id: delivery.id, status: CANCELING }, data: { status: delivery.status } });
+    logError(context, e, { deliveryId, shop });
+    return { error: `Uber no permitió cancelar el envío: ${e instanceof Error ? e.message : "error desconocido"}` };
+  }
+
+  await db.delivery.update({
+    where: { id: delivery.id },
+    data: { status: "canceled", failureReason: STORE_CANCELED_NOTE },
+  });
+  logInfo(context, "La tienda canceló el envío", { shop, orderNumber: delivery.orderNumber });
+
+  const reopened = await cancelOrderFulfillments(admin, delivery.orderId, context);
+  if (!reopened) {
+    return {
+      ok: true,
+      warning: `Envío ${delivery.orderNumber} cancelado en Uber, pero Shopify no dejó reabrir el pedido. Ábrelo en Shopify y cancela la preparación para poder despacharlo de nuevo.`,
+    };
+  }
+  return { ok: true };
+}
 
 export const UBER_CANCELED_REASON =
   "Uber Direct canceló el envío (normalmente porque no encontró un courier disponible). Vuelve a despacharlo.";
@@ -116,6 +173,11 @@ export async function applyUberStatus(
   live: LiveDelivery,
   context: string
 ): Promise<string> {
+  // La tienda está cancelando este envío, o re-despachando el pedido (la fila aún
+  // tiene el ID de Uber del envío ANTERIOR): lo que Uber reporte de ese envío no
+  // debe pisar la operación en curso.
+  if (delivery.status === CANCELING || delivery.status === CREATING) return delivery.status;
+
   const details = liveDetails(live);
 
   if (!VALID_STATUSES.includes(live.status) || live.status === delivery.status) {
@@ -143,7 +205,9 @@ export async function applyUberStatus(
   // la vez, uno solo aplica el cambio (y manda el evento y el aviso por correo).
   const returnedReason = live.status === "returned" ? uberReturnedReason(live.issueReason) : null;
   const changed = await db.delivery.updateMany({
-    where: { id: delivery.id, status: { not: live.status } },
+    // Nunca pisar una cancelación de la tienda (en curso o terminada), aunque la
+    // consulta a Uber haya salido antes de que la tienda cancelara.
+    where: { id: delivery.id, status: { notIn: [live.status, CANCELING, CREATING, "canceled"] } },
     data: {
       status: live.status,
       ...details,
@@ -184,7 +248,7 @@ export async function handleUberCancellation(
   const failureReason = uberCanceledReason(issueReason);
   // Solo una vez por cancelación, aunque el webhook y el panel la vean a la vez.
   const changed = await db.delivery.updateMany({
-    where: { id: delivery.id, status: { notIn: ["failed", "canceled"] } },
+    where: { id: delivery.id, status: { notIn: ["failed", "canceled", CANCELING, CREATING] } },
     data: { status: "failed", failureReason },
   });
   if (changed.count === 0) return;

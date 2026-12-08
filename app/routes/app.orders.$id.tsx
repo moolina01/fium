@@ -4,7 +4,15 @@ import { Form, Link, useActionData, useLoaderData, useNavigation } from "react-r
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
-import { getDeliveryQuote, createDelivery, uberCredsFromConfig } from "../services/uber-direct.server";
+import { getDeliveryQuote, createDelivery, uberCredsFromConfig, isUncertainDeliveryCreation } from "../services/uber-direct.server";
+import {
+  claimDispatch,
+  completeDispatch,
+  expireStaleDispatches,
+  failDispatch,
+  releaseDispatch,
+  UNCERTAIN_CREATION_REASON,
+} from "../lib/dispatch-claim.server";
 import { PACKAGE_SIZES, toPackageSize, sizeFromGrams, formatKg, effectiveSize, CAR_ONLY_SIZE, VEHICLE_LABEL } from "../lib/package-size";
 import { normalizeChileanPhone } from "../lib/phone";
 import { fulfillOrderWithTracking } from "../lib/fulfillment.server";
@@ -86,11 +94,13 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const orderId = params.id!;
 
   const shopifyOrderId = `gid://shopify/Order/${orderId}`;
+  await expireStaleDispatches(session.shop);
   const [order, storeConfig, existingDelivery] = await Promise.all([
     fetchOrder(admin, orderId),
     db.storeConfig.findUnique({ where: { shop: session.shop } }),
     db.delivery.findFirst({
-      where: { orderId: shopifyOrderId, shop: session.shop, status: { not: "failed" } },
+      // failed y canceled se pueden despachar de nuevo; cualquier otro estado ya está en curso.
+      where: { orderId: shopifyOrderId, shop: session.shop, status: { notIn: ["failed", "canceled"] } },
     }),
   ]);
 
@@ -205,15 +215,49 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
   // Uber exige E.164; tiendas antiguas pueden tener el teléfono guardado sin formato.
   const pickupPhone = normalizeChileanPhone(storeConfig.phone) || storeConfig.phone;
 
-  let activeQuoteId = quoteId;
+  const base = {
+    shop: session.shop,
+    orderId: order.id,
+    orderNumber: order.name,
+    customerName: order.shippingAddress.name,
+    customerAddress: order.shippingAddress.address1,
+    customerComuna: order.shippingAddress.city,
+  };
+
+  // Reservar el pedido ANTES de llamar a Uber: si ya está despachado (otra pestaña,
+  // otro usuario, el auto-despacho, o un reenvío del formulario), no se pide un
+  // segundo courier. Un envío anterior fallido sí se puede reintentar.
+  const claim = await claimDispatch(base, { retakeFailed: true });
+  if (!claim) {
+    return {
+      error:
+        "Este pedido ya fue despachado (o se está despachando en este momento). Revísalo en \"En curso\" del inicio antes de intentarlo de nuevo.",
+    };
+  }
+
+  const deliveryInput = {
+    pickupName: storeConfig.contactName, pickupAddress, pickupPhone, pickupNotes,
+    dropoffName: order.shippingAddress.name, dropoffAddress, dropoffPhone, dropoffNotes, manifestItems, manifestTotalValue, externalId, testMode, testScenario, undeliverableAction,
+  };
+
+  // Si Uber no respondió al CREAR el envío, puede que igual lo haya creado: el
+  // pedido queda "failed" con el aviso de revisar Uber, en vez de dejar reintentar
+  // a ciegas. Cualquier otro error no creó nada: se deshace la reserva.
+  async function onUberError(e: unknown, fallback: string) {
+    if (isUncertainDeliveryCreation(e)) {
+      logError("orders/manual-dispatch", e, { shop: session.shop, orderNumber: order!.name });
+      await failDispatch(claim!, UNCERTAIN_CREATION_REASON);
+      return { error: UNCERTAIN_CREATION_REASON };
+    }
+    await releaseDispatch(claim!);
+    return { error: (e instanceof Error && e.message) || fallback };
+  }
+
   let delivery;
   try {
-    delivery = await createDelivery(creds, {
-      quoteId: activeQuoteId,
-      pickupName: storeConfig.contactName, pickupAddress, pickupPhone, pickupNotes,
-      dropoffName: order.shippingAddress.name, dropoffAddress, dropoffPhone, dropoffNotes, manifestItems, manifestTotalValue, externalId, testMode, testScenario, undeliverableAction,
-    });
+    delivery = await createDelivery(creds, { quoteId, ...deliveryInput });
   } catch (e) {
+    if (isUncertainDeliveryCreation(e)) return onUberError(e, "Error al crear el envío en Uber Direct.");
     const msg = e instanceof Error ? e.message : "";
     // Si el quote expiró, obtener uno nuevo y reintentar una vez
     if (msg.toLowerCase().includes("expired") || msg.includes("quote") || msg.includes("422") || msg.includes("invalid")) {
@@ -222,6 +266,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
         if (freshQuote.fee > quotedFee) {
           // La cotización venció y Uber ahora cobra más: no se crea el envío;
           // se muestra el precio nuevo para que la tienda decida.
+          await releaseDispatch(claim);
           return {
             priceChanged: {
               previousFee: quotedFee,
@@ -232,16 +277,12 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
             },
           };
         }
-        delivery = await createDelivery(creds, {
-          quoteId: freshQuote.id,
-          pickupName: storeConfig.contactName, pickupAddress, pickupPhone, pickupNotes,
-          dropoffName: order.shippingAddress.name, dropoffAddress, dropoffPhone, dropoffNotes, manifestItems, manifestTotalValue, externalId, testMode, testScenario, undeliverableAction,
-        });
+        delivery = await createDelivery(creds, { quoteId: freshQuote.id, ...deliveryInput });
       } catch (e2) {
-        return { error: e2 instanceof Error ? e2.message : "Error al crear el envío en Uber Direct." };
+        return onUberError(e2, "Error al crear el envío en Uber Direct.");
       }
     } else {
-      return { error: msg || "Error al crear el envío en Uber Direct." };
+      return onUberError(e, "Error al crear el envío en Uber Direct.");
     }
   }
 
@@ -252,22 +293,13 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
     });
   }
 
-  // Borrar cualquier registro fallido previo del auto-despacho
-  await db.delivery.deleteMany({ where: { orderId: order.id, shop: session.shop, status: "failed" } });
-
-  const created = await db.delivery.create({
-    data: {
-      shop: session.shop,
-      orderId: order.id,
-      orderNumber: order.name,
-      customerName: order.shippingAddress.name,
-      customerAddress: order.shippingAddress.address1,
-      customerComuna: order.shippingAddress.city,
-      uberDeliveryId: delivery.id,
-      uberTrackingUrl: delivery.trackingUrl,
-      status: delivery.status,
-      quoteAmount: delivery.fee ? delivery.fee / 100 : null,
-    },
+  // El envío ya existe en Uber. Si este guardado fallara, la reserva queda en
+  // "creating" y el dashboard la muestra como "quedó a medias, revisa Uber".
+  const created = await completeDispatch(claim, base, {
+    uberDeliveryId: delivery.id,
+    uberTrackingUrl: delivery.trackingUrl ?? null,
+    status: delivery.status,
+    quoteAmount: delivery.fee ? delivery.fee / 100 : null,
   });
 
   // Marcar fulfilled en Shopify con el tracking de Uber — saca la orden de

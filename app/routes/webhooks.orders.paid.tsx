@@ -1,7 +1,14 @@
 import { authenticate, unauthenticated } from "../shopify.server";
 import type { ActionFunctionArgs } from "react-router";
 import db from "../db.server";
-import { getDeliveryQuote, createDelivery, uberCredsFromConfig, describeUberError } from "../services/uber-direct.server";
+import {
+  getDeliveryQuote,
+  createDelivery,
+  uberCredsFromConfig,
+  describeUberError,
+  isUncertainDeliveryCreation,
+} from "../services/uber-direct.server";
+import { claimDispatch, completeDispatch, failDispatch, UNCERTAIN_CREATION_REASON } from "../lib/dispatch-claim.server";
 import { logError, logInfo } from "../lib/logger.server";
 import { toPackageSize, sizeFromGrams, effectiveSize } from "../lib/package-size";
 import { normalizeChileanPhone } from "../lib/phone";
@@ -103,14 +110,21 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     customerComuna: order.shipping_address.city,
   };
 
-  // 1) Llamar a Uber (puede fallar) — separado del insert para no mezclar errores
-  let deliveryData: typeof baseData & {
-    uberDeliveryId?: string;
-    uberTrackingUrl?: string;
-    status: string;
-    quoteAmount?: number;
-    failureReason?: string;
-  };
+  // 1) Reservar el pedido ANTES de llamar a Uber. Si Shopify reenvía este webhook
+  // mientras esperamos a Uber, el reintento choca con la reserva y no pide un
+  // segundo courier (ver dispatch-claim.server.ts).
+  const claim = await claimDispatch(baseData, { retakeFailed: false });
+  if (!claim) {
+    logInfo("orders.paid/duplicate", "pedido ya reservado o despachado (reintento de webhook)", {
+      shop,
+      orderNumber: order.name,
+    });
+    return new Response("OK", { status: 200 });
+  }
+
+  // 2) Llamar a Uber (puede fallar) y guardar el resultado en la reserva
+  let uber: { uberDeliveryId: string; uberTrackingUrl: string | null; status: string; quoteAmount: number } | null =
+    null;
   try {
     // Credenciales de Uber de esta tienda. Si no conectó su cuenta, esto lanza y
     // el delivery queda como "failed" (visible en el dashboard para despacho manual).
@@ -133,11 +147,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     // Uber no puede ejecutar el envío sin teléfono. Si la orden no trae el del
     // cliente, usamos el teléfono de la tienda como respaldo y lo dejamos trazado.
-    const customerPhone =
-      normalizeChileanPhone(order.shipping_address.phone) ||
-      normalizeChileanPhone(order.customer?.phone) ||
-      normalizeChileanPhone(order.billing_address?.phone) ||
-      null;
+    const customerPhone = orderMeta.customerPhone;
     const dropoffPhone = customerPhone || normalizeChileanPhone(config.phone) || "";
     if (!customerPhone && dropoffPhone) {
       logInfo(
@@ -172,44 +182,36 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       testMode: isUberTestShop(shop),
     });
 
-    deliveryData = {
-      ...baseData,
+    uber = {
       uberDeliveryId: delivery.id,
-      uberTrackingUrl: delivery.trackingUrl,
+      uberTrackingUrl: delivery.trackingUrl ?? null,
       status: delivery.status,
       quoteAmount: quote.fee / 100,
     };
   } catch (err) {
     logError("orders.paid/auto-dispatch", err, { shop, orderNumber: order.name });
-    deliveryData = { ...baseData, status: "failed", failureReason: describeUberError(err) };
+    // Si Uber no respondió al CREAR el envío, puede que igual lo haya creado: se
+    // avisa a la tienda para que revise su panel de Uber antes de reintentar.
+    const reason = isUncertainDeliveryCreation(err) ? UNCERTAIN_CREATION_REASON : describeUberError(err);
+    const failed = await failDispatch(claim, reason);
+    await notifyDeliveryProblem(failed.id, "auto_failed", failed.failureReason);
   }
 
-  // 2) Insertar — si otro webhook concurrente ya insertó, ignorar el choque (P2002)
-  let inserted = true;
-  try {
-    const created = await db.delivery.create({ data: deliveryData });
-    if (created.status === "failed") await notifyDeliveryProblem(created.id, "auto_failed", created.failureReason);
-  } catch (e) {
-    if ((e as { code?: string })?.code === "P2002") {
-      inserted = false;
-      logInfo("orders.paid/duplicate", "delivery ya existía (carrera de webhooks)", {
-        shop,
-        orderNumber: order.name,
-      });
-    } else {
-      throw e;
-    }
-  }
+  // Fuera del try: el envío YA existe en Uber, así que un error al guardarlo no
+  // puede marcarlo como "falló" (invitaría a despacharlo de nuevo). Si esto
+  // fallara, la reserva queda en "creating" y el dashboard la muestra como
+  // "quedó a medias, revisa Uber".
+  if (uber) await completeDispatch(claim, baseData, uber);
 
   // 3) Marcar fulfilled en Shopify con el tracking de Uber — solo si el envío
-  // se creó OK y no fue una reentrega duplicada. Usa el token offline guardado.
-  if (inserted && deliveryData.uberDeliveryId) {
+  // se creó OK (los reintentos duplicados ya salieron en el paso 1). Usa el token offline guardado.
+  if (uber) {
     try {
       const { admin } = await unauthenticated.admin(shop);
       await fulfillOrderWithTracking(
         admin,
         shopifyOrderId,
-        deliveryData.uberTrackingUrl ?? null,
+        uber.uberTrackingUrl,
         "orders.paid/auto-fulfill"
       );
     } catch (err) {

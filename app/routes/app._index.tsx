@@ -4,11 +4,16 @@ import { Link, useFetcher, useLoaderData, useRevalidator, useSearchParams } from
 import { authenticate, registerCarrierService } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import db from "../db.server";
-import { getDelivery, cancelDelivery, getStoreUberCreds, type UberCreds } from "../services/uber-direct.server";
+import { getDelivery, getStoreUberCreds, type UberCreds } from "../services/uber-direct.server";
 import { getSetupChecklist, type SetupChecklist } from "../lib/setup.server";
 import { saveUberCredentials } from "../lib/uber-credentials.server";
 import { logError } from "../lib/logger.server";
-import { applyUberStatus, reopenReturnedDelivery } from "../lib/delivery-status.server";
+import { applyUberStatus, cancelDeliveryByStore, reopenReturnedDelivery } from "../lib/delivery-status.server";
+import {
+  expireStaleDispatches,
+  STALE_CREATING_REASON,
+  UNCERTAIN_CREATION_REASON,
+} from "../lib/dispatch-claim.server";
 import { Bike, Car, Check, ChevronRight, Motorbike, Phone } from "lucide-react";
 import { FONT } from "../lib/theme";
 import { CountUp } from "../components/CountUp";
@@ -33,6 +38,10 @@ type Order = {
   // true si Uber canceló un envío ya creado; false si nunca se pudo crear.
   failedAfterDispatch: boolean;
   failureReason: string | null;
+  // La tienda canceló el envío anterior: se puede despachar de nuevo (no es un problema).
+  canceledByStore: boolean;
+  // Falló sin saber si Uber alcanzó a crear el envío: revisar el panel de Uber antes de reintentar.
+  needsUberCheck: boolean;
 };
 
 // Envío que Uber devolvió a la tienda y que la tienda aún no marcó como visto.
@@ -137,6 +146,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     cursor = ordersData.pageInfo.endCursor;
   }
 
+  // Reservas de despacho que quedaron a medias → "failed" con aviso de revisar Uber.
+  await expireStaleDispatches(session.shop);
   let deliveries = await db.delivery.findMany({ where: { shop: session.shop } });
 
   // Sync con Uber (estado, ETA y conductor) como respaldo de los webhooks. El
@@ -192,9 +203,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   });
   const dismissedOrderIds = new Set(dismissed.map((d) => d.orderId));
 
-  // failed se excluye: la orden debe reaparecer en "Por despachar" para despacho manual
+  // failed y canceled se excluyen: la orden debe reaparecer en "Por despachar" para
+  // despacharla de nuevo (canceled = la tienda canceló el envío anterior).
   const deliveredOrderIds = new Set(
-    deliveries.filter((d: any) => d.status !== "failed").map((d: any) => d.orderId)
+    deliveries.filter((d: any) => d.status !== "failed" && d.status !== "canceled").map((d: any) => d.orderId)
+  );
+  const canceledByStoreIds = new Set(
+    deliveries.filter((d: any) => d.status === "canceled").map((d: any) => d.orderId)
   );
   const failedOrderIds = new Set(
     deliveries.filter((d: any) => d.status === "failed").map((d: any) => d.orderId)
@@ -246,6 +261,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       autoDispatchFailed: failedOrderIds.has(e.node.id),
       failedAfterDispatch: failedAfterDispatchIds.has(e.node.id),
       failureReason: failureReasonByOrderId.get(e.node.id) ?? null,
+      canceledByStore: canceledByStoreIds.has(e.node.id),
+      needsUberCheck: [UNCERTAIN_CREATION_REASON, STALE_CREATING_REASON].includes(
+        failureReasonByOrderId.get(e.node.id) ?? ""
+      ),
       };
     });
 
@@ -317,7 +336,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     activeDeliveries,
     history,
     active: deliveries.filter((d: any) =>
-      ["pending", "pickup", "pickup_complete", "dropoff"].includes(d.status)
+      ["creating", "pending", "pickup", "pickup_complete", "dropoff"].includes(d.status)
     ).length,
     delivered: deliveries.filter(
       (d: any) => d.status === "delivered" && new Date(d.createdAt).toDateString() === todayStr
@@ -402,26 +421,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "cancel_delivery") {
-    const deliveryId = formData.get("deliveryId") as string;
-    const delivery = await db.delivery.findFirst({ where: { id: deliveryId, shop: session.shop } });
-    if (!delivery?.uberDeliveryId) return { error: "Envío no encontrado." };
-    try {
-      // Se marca "canceled" ANTES de llamar a Uber: así el webhook de cancelación
-      // que manda Uber no se confunde con una cancelación de Uber (sin courier).
-      await db.delivery.update({ where: { id: deliveryId }, data: { status: "canceled" } });
-      try {
-        const creds = await getStoreUberCreds(session.shop);
-        await cancelDelivery(creds, delivery.uberDeliveryId);
-      } catch (e) {
-        await db.delivery.update({ where: { id: deliveryId }, data: { status: delivery.status } });
-        throw e;
-      }
-      return { ok: true };
-    } catch (e) {
-      logError("dashboard/cancel-delivery", e, { deliveryId, shop: session.shop });
-      const msg = e instanceof Error ? e.message : "No se pudo cancelar.";
-      return { error: msg };
-    }
+    return cancelDeliveryByStore(admin, session.shop, formData.get("deliveryId") as string, "dashboard/cancel-delivery");
   }
 
   return { error: "Acción desconocida." };
@@ -1027,7 +1027,9 @@ function OrderTable({ orders, onDismiss }: { orders: Order[]; onDismiss: (order:
               background: "#FEF2F2", borderRadius: "6px",
               fontSize: "12px", color: "#DC2626", fontWeight: "500",
             }}>
-              {order.failedAfterDispatch
+              {order.needsUberCheck
+                ? order.failureReason
+                : order.failedAfterDispatch
                 ? order.failureReason ?? "Uber Direct canceló el envío. Vuelve a despacharlo."
                 : <>
                     {order.failureReason
@@ -1035,6 +1037,16 @@ function OrderTable({ orders, onDismiss }: { orders: Order[]; onDismiss: (order:
                       : "El auto-despacho falló al contactar Uber Direct."}{" "}
                     Despacha manualmente.
                   </>}
+            </div>
+          )}
+          {order.canceledByStore && (
+            <div style={{
+              margin: "0 16px 10px",
+              padding: "7px 12px",
+              background: "#F3F4F6", borderRadius: "6px",
+              fontSize: "12px", color: "#4B5563", fontWeight: "500",
+            }}>
+              Cancelaste el envío anterior. Puedes despacharlo de nuevo.
             </div>
           )}
         </div>
@@ -1260,10 +1272,17 @@ const DELIVERY_STEPS = ["Buscando conductor", "Va a tu tienda", "Camino al clien
 const STEP_BY_STATUS: Record<string, number> = { pending: 0, pickup: 1, pickup_complete: 2, dropoff: 2, delivered: 3 };
 
 function DeliveryRow({ d, now, delay = 0, highlight = false, leaving = false }: { d: ActiveDelivery; now: number; delay?: number; highlight?: boolean; leaving?: boolean }) {
-  const fetcher = useFetcher<{ error?: string; ok?: boolean }>();
+  const fetcher = useFetcher<{ error?: string; ok?: boolean; warning?: string }>();
   const [confirming, setConfirming] = useState(false);
+  // Cancelado en Uber pero Shopify no dejó reabrir el pedido: la fila desaparece
+  // de "En curso", así que el aviso va en un toast que sobrevive a eso.
+  const warning = fetcher.data?.warning;
+  useEffect(() => {
+    if (warning) showToast(warning, { isError: true, duration: 10000 });
+  }, [warning]);
   const busy = fetcher.state !== "idle";
-  const canCancel = !["delivered", "canceled", "returned"].includes(d.status);
+  // "creating": Uber aún no confirma el envío, no hay nada que cancelar todavía.
+  const canCancel = !["creating", "canceling", "delivered", "canceled", "returned"].includes(d.status);
   const step = STEP_BY_STATUS[d.status] ?? 0;
 
   // El conductor está por llegar (o ya llegó) a retirar: lo más importante para la tienda.
@@ -1548,11 +1567,13 @@ function HistoryRow({ d, delay = 0, highlight = false }: { d: HistoryDelivery; d
 
 function StatusDot({ status }: { status: string }) {
   const map: Record<string, { label: string; color: string }> = {
+    creating:        { label: "Creando envío",     color: "#9ca3af" },
     pending:         { label: "Buscando conductor", color: "#EF9F27" },
     pickup:          { label: "Va a tu tienda",    color: "#3B82F6" },
     pickup_complete: { label: "Retirado",          color: "#3B82F6" },
     dropoff:         { label: "Camino al cliente", color: "#4B2BE0" },
     delivered:       { label: "Entregado",         color: "#1D9E75" },
+    canceling:       { label: "Cancelando…",       color: "#9ca3af" },
     canceled:        { label: "Cancelado",         color: "#DC2626" },
     returned:        { label: "Vuelve a la tienda", color: "#DC2626" },
   };

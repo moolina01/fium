@@ -50,7 +50,7 @@ describe("applyUberStatus", () => {
     const status = await applyUberStatus(delivery, { status: "canceled", issueReason: "customer_unavailable" }, "test");
     expect(status).toBe("failed");
     expect(db.delivery.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: "d1", status: { notIn: ["failed", "canceled"] } },
+      where: { id: "d1", status: { notIn: ["failed", "canceled", "canceling", "creating"] } },
       data: expect.objectContaining({ status: "failed" }),
     }));
     expect(fulfillment.cancelOrderFulfillments).toHaveBeenCalledTimes(1);
